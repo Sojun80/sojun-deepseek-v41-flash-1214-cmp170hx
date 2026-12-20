@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""ds41-1214-start RECIPE_DIR - fail-closed start of the 1214 recipe with the Engram tables held in RAM.
+
+Reads RECIPE_DIR/.env (the patched GNmac recipe from setup.sh) for MODELS_DIR, NAME, PORT and ENGRAM_RAM_DIR, then:
+  1. refuses to run with swap on, with another listed model server running, or with busy GPUs (waits up to 60 s /
+     180 s for ones that are still stopping);
+  2. mounts ENGRAM_RAM_DIR as its own noswap tmpfs (size ENGRAM_TMPFS_SIZE, default 200G) and copies the Engram
+     shards there from MODELS_DIR/DeepSeek-V4.1-Flash-1214-engram, unless a verified copy is already present;
+  3. checks every copied file's SHA-256 against the master copy (hashed once, cached in ENGRAM_HASHES);
+  4. starts the container through RECIPE_DIR/serve.sh (which mounts the tmpfs over the Engram directory) and waits
+     for /health and the served model name.
+Run as root (it mounts a tmpfs); the container is started as RUN_AS (default: the owner of RECIPE_DIR).
+Optional .env settings: ENGRAM_TMPFS_SIZE, ENGRAM_HASHES, COPY_GATE_GIB (default 250), RESERVE_GIB (default 60),
+OTHER_SERVERS (space-separated container names that must not be running), START_TIMEOUT_MIN (default 45).
+"""
+import hashlib, json, os, pwd, re, shlex, subprocess, sys, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+MODEL = 'deepseek-v4.1-flash'
+ENGRAM_NAME = 'DeepSeek-V4.1-Flash-1214-engram'
+
+
+def run(*a, capture=False):
+    r = subprocess.run(a, check=True, text=True, capture_output=capture)
+    return r.stdout if capture else None
+
+
+def load_env(path):
+    out = {}
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        k, v = line.split('=', 1)
+        out[k.strip()] = ' '.join(shlex.split(v)) if v.strip() else ''
+    return out
+
+
+def meminfo(name):
+    m = re.search(r'^' + name + r':\s+(\d+)', Path('/proc/meminfo').read_text(), re.M)
+    if not m:
+        raise RuntimeError('missing meminfo ' + name)
+    return int(m.group(1)) * 1024
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb', buffering=0) as f:
+        for chunk in iter(lambda: f.read(16 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def hash_all(directory, names):
+    with ThreadPoolExecutor(8) as pool:
+        return dict(zip(names, pool.map(lambda n: sha256(directory / n), names)))
+
+
+def container_state(name):
+    r = subprocess.run(['docker', 'inspect', name], capture_output=True, text=True)
+    return json.loads(r.stdout)[0]['State'] if r.returncode == 0 else None
+
+
+def wait_until(check, seconds, what):
+    deadline = time.time() + seconds
+    while True:
+        problem = check()
+        if not problem:
+            return
+        if time.time() >= deadline:
+            raise RuntimeError(f'{what}: {problem}')
+        time.sleep(5)
+
+
+def gpu_problem():
+    apps = run('nvidia-smi', '--query-compute-apps=pid,process_name,used_memory',
+               '--format=csv,noheader,nounits', capture=True).strip()
+    if apps:
+        return 'GPU compute is active: ' + apps
+    used = [int(x) for x in run('nvidia-smi', '--query-gpu=memory.used', '--format=csv,noheader,nounits',
+                                capture=True).split()]
+    if any(x > 256 for x in used):
+        return f'GPU memory in use (MiB): {used}'
+    return None
+
+
+def mounted_tmpfs(dest):
+    r = subprocess.run(['findmnt', '-n', '-o', 'FSTYPE,OPTIONS', '--mountpoint', str(dest)],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    fstype, options = r.stdout.split()
+    return fstype, options.split(',')
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise RuntimeError('usage: ds41-1214-start RECIPE_DIR')
+    recipe = Path(sys.argv[1]).resolve()
+    env = load_env(recipe / '.env')
+    models = Path(env['MODELS_DIR'])
+    name = env.get('NAME', 'ds41-flash')
+    port = int(env.get('PORT', '8000'))
+    dest = Path(env.get('ENGRAM_RAM_DIR') or '')
+    if not str(dest) or dest == Path('.'):
+        raise RuntimeError('set ENGRAM_RAM_DIR in .env (an empty directory reserved for the Engram tmpfs)')
+    source = models / ENGRAM_NAME
+    hashes = Path(env.get('ENGRAM_HASHES') or (recipe / '.engram-sha256.json'))
+    size = env.get('ENGRAM_TMPFS_SIZE', '200G')
+    copy_gate = int(env.get('COPY_GATE_GIB', '250')) * 1024**3
+    reserve = int(env.get('RESERVE_GIB', '60')) * 1024**3
+    others = env.get('OTHER_SERVERS', '').split()
+    run_as = env.get('RUN_AS') or pwd.getpwuid(recipe.stat().st_uid).pw_name
+    timeout_min = int(env.get('START_TIMEOUT_MIN', '45'))
+
+    if os.geteuid() != 0:
+        raise RuntimeError('run as root (it mounts a tmpfs)')
+    if meminfo('SwapTotal') != 0:
+        raise RuntimeError('swap is enabled; refusing to claim guaranteed RAM residency')
+
+    state = container_state(name)
+    running = bool(state and state.get('Running'))
+    if not running:
+        def other_problem():
+            live = run('docker', 'ps', '--format', '{{.Names}}', capture=True).split()
+            busy = [n for n in live if n in others and n != name]
+            return 'still running: ' + ', '.join(busy) if busy else None
+        wait_until(other_problem, 180, 'another model server is running, stop it first')
+        wait_until(gpu_problem, 60, 'GPUs are not idle')
+
+    names = sorted(p.name for p in source.iterdir() if p.is_file() and not p.name.startswith('.'))
+    if 'model-00047-of-00048.safetensors' not in names:
+        raise RuntimeError(f'{source} has no Engram shards; run tools/download-1214.sh first')
+    sizes = {n: (source / n).stat().st_size for n in names}
+    if hashes.is_file():
+        rec = json.loads(hashes.read_text())
+        if set(rec) != set(names) or any(rec[n][0] != sizes[n] for n in names):
+            raise RuntimeError(f'{hashes} does not match {source}; delete it to re-hash deliberately')
+    else:
+        print('Hashing the Engram master copy once', flush=True)
+        rec = {n: [sizes[n], h] for n, h in hash_all(source, names).items()}
+        hashes.write_text(json.dumps(rec, indent=1))
+
+    dest.mkdir(mode=0o755, parents=True, exist_ok=True)
+    if mounted_tmpfs(dest) is None:
+        if any(dest.iterdir()):
+            raise RuntimeError(f'{dest} is not mounted but not empty')
+        if meminfo('MemAvailable') < copy_gate:
+            raise RuntimeError(f'MemAvailable below the {copy_gate >> 30} GiB copy gate')
+        run('mount', '-t', 'tmpfs', '-o', f'size={size},mode=0755,nodev,nosuid,noexec,noswap', 'tmpfs', str(dest))
+    mt = mounted_tmpfs(dest)
+    if mt is None or mt[0] != 'tmpfs' or 'noswap' not in mt[1]:
+        raise RuntimeError(f'{dest} is not its own noswap tmpfs')
+
+    stamp = dest / '.verified'
+    ok = (stamp.is_file() and json.loads(stamp.read_text()) == rec and
+          all((dest / n).is_file() and (dest / n).stat().st_size == rec[n][0] for n in rec))
+    if not ok:
+        if running:
+            raise RuntimeError('container is running on an unverified RAM copy; stop it first')
+        print('Copying the Engram tables into RAM', flush=True)
+        stamp.unlink(missing_ok=True)
+        for n in rec:
+            run('cp', '--preserve=timestamps', str(source / n), str(dest / n))
+        got = hash_all(dest, sorted(rec))
+        bad = [n for n in rec if got[n] != rec[n][1]]
+        if bad:
+            raise RuntimeError('SHA-256 mismatch in RAM copy: ' + ', '.join(bad))
+        stamp.write_text(json.dumps(rec))
+        print(f'Verified {len(rec)} files in RAM', flush=True)
+    if meminfo('MemAvailable') < reserve:
+        raise RuntimeError(f'MemAvailable below the {reserve >> 30} GiB reserve after the copy')
+
+    state = container_state(name)
+    if not (state and state.get('Running')):
+        if state:
+            run('docker', 'rm', name)   # serve.sh refuses an existing container; recreate it from .env
+        run('runuser', '-u', run_as, '--', 'bash', str(recipe / 'serve.sh'))
+
+    deadline = time.time() + timeout_min * 60
+    while time.time() < deadline:
+        state = container_state(name)
+        if not state or not state.get('Running'):
+            raise RuntimeError(f'{name} exited during startup; see docker logs {name}')
+        try:
+            with urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=3) as r:
+                if r.status == 200:
+                    with urllib.request.urlopen(f'http://127.0.0.1:{port}/v1/models', timeout=3) as m:
+                        ids = [x.get('id') for x in json.load(m).get('data', [])]
+                    if MODEL not in ids:
+                        raise RuntimeError(f'unexpected models {ids}')
+                    print(f'DeepSeek-V4.1-Flash-1214 is healthy on 127.0.0.1:{port}', flush=True)
+                    return
+        except (OSError, TimeoutError):
+            pass
+        time.sleep(10)
+    raise RuntimeError(f'{name} did not become healthy within {timeout_min} minutes')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as exc:
+        print('ds41-1214-start: FAIL CLOSED:', exc, file=sys.stderr, flush=True)
+        raise SystemExit(1)

@@ -1,0 +1,18 @@
+# Example unit: copy to /etc/systemd/system/, set RECIPE_DIR, then `systemctl daemon-reload`.
+# Left un-enabled on purpose: start it by hand (systemctl start ds41-1214) so a reboot never grabs the GPUs.
+[Unit]
+Description=DeepSeek-V4.1-Flash-1214 on 4x CMP 170HX (GNmac 1.2.0 recipe, LibertAI EXL3) with RAM-backed Engram
+Requires=docker.service
+After=docker.service local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=7200
+Environment=RECIPE_DIR=/opt/gnmac-1214
+ExecStart=/usr/local/sbin/ds41-1214-start ${RECIPE_DIR}
+# serve.sh names the container from .env (NAME=ds41-1214 in .env.1214.example)
+ExecStop=/usr/bin/docker stop -t 120 ds41-1214
+
+[Install]
+WantedBy=multi-user.target
