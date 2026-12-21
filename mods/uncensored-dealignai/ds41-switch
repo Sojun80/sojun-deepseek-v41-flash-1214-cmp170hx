@@ -1,0 +1,36 @@
+#!/bin/bash
+# ds41-switch stock|dealignai|status - pick which 1214 build the recipe runs, then restart its systemd unit
+# (non-blocking). Sets HYBRID= in RECIPE_DIR/.env; the engine keeps the served name deepseek-v4.1-flash.
+# Settings (environment, else /etc/default/ds41): RECIPE_DIR (default /opt/gnmac-1214), UNIT (default ds41-1214.service).
+set -euo pipefail
+[ -f /etc/default/ds41 ] && . /etc/default/ds41
+RECIPE_DIR=${RECIPE_DIR:-/opt/gnmac-1214}
+UNIT=${UNIT:-ds41-1214.service}
+ENV=$RECIPE_DIR/.env
+NAME=$(sed -n 's/^NAME=\([^ #]*\).*/\1/p' "$ENV" | tail -1); NAME=${NAME:-ds41-1214}
+PORT=$(sed -n 's/^PORT=\([^ #]*\).*/\1/p' "$ENV" | tail -1); PORT=${PORT:-8000}
+declare -A HYB=([stock]=DeepSeek-V4.1-Flash-1214-hybrid [dealignai]=DeepSeek-V4.1-Flash-1214-hybrid-dealignai)
+
+loaded() { docker inspect "$NAME" --format '{{range .Config.Cmd}}{{.}} {{end}}' 2>/dev/null \
+             | tr ' ' '\n' | sed -n 's#^/models/##p' | head -1; }
+
+case "${1:-status}" in
+  status)
+    echo "configured: $(sed -n 's/^HYBRID=//p' "$ENV" | tail -1)"
+    echo "container:  $(loaded || true)"
+    echo "unit:       $(systemctl is-active "$UNIT" || true)"
+    echo "health:     $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health" || true)";;
+  stock|dealignai)
+    [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+    want=${HYB[$1]}
+    models=$(sed -n 's/^MODELS_DIR=\([^ #]*\).*/\1/p' "$ENV" | tail -1)
+    [ -d "$models/$want" ] || { echo "missing $models/$want" >&2; exit 1; }
+    if grep -q '^HYBRID=' "$ENV"; then sed -i "s/^HYBRID=.*/HYBRID=$want/" "$ENV"; else echo "HYBRID=$want" >> "$ENV"; fi
+    echo "switching to $1 ($want)"
+    systemctl stop "$UNIT" || true
+    docker rm "$NAME" >/dev/null 2>&1 || true      # serve.sh refuses to reuse an existing (stopped) container
+    systemctl reset-failed "$UNIT" 2>/dev/null || true
+    systemctl start --no-block "$UNIT"
+    echo "started; follow with: ds41-switch status";;
+  *) echo "usage: ds41-switch stock|dealignai|status" >&2; exit 2;;
+esac

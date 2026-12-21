@@ -1,0 +1,4 @@
+# /etc/default/ds41 - read by ds41-switch and ds41-router
+RECIPE_DIR=/opt/gnmac-1214          # the patched recipe directory (holds .env and serve.sh)
+UNIT=ds41-1214.service              # the systemd unit that starts it (systemd/ds41-1214.service)
+# ROUTER_PORT=8001

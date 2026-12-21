@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""ds41-router - OpenAI-compatible front for the one-model-at-a-time DeepSeek-V4.1-Flash-1214 server.
+
+Listens on 127.0.0.1:ROUTER_PORT (default 8001) and always lists both builds, whichever (if any) is loaded:
+  DeepSeek-V4.1-Flash-1214-stock      -> DeepSeek-V4.1-Flash-1214-hybrid
+  DeepSeek-V4.1-Flash-1214-dealignai  -> DeepSeek-V4.1-Flash-1214-hybrid-dealignai
+A chat/completions request for the loaded, healthy build is proxied to the engine (streaming included, model renamed
+to the engine's served name). A request for the other build, or when nothing is up, runs `ds41-switch <build>` and
+answers at once with a short status message; while it loads, requests get a progress message. Requests that name the
+engine's own model (deepseek-v4.1-flash) go to whatever is loaded. Every other path is passed through unchanged.
+Point a chat UI (e.g. Open WebUI) at http://127.0.0.1:8001/v1 and turn off its background title/tag/follow-up
+generation, which would otherwise send extra requests. Runs as root (it restarts the systemd unit). No auth: keep it
+on localhost. Settings: environment, else /etc/default/ds41 (RECIPE_DIR, UNIT, ROUTER_PORT, SWITCH).
+"""
+import calendar, http.client, json, os, re, subprocess, threading, time, uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+
+def settings():
+    cfg = {}
+    try:
+        for line in open('/etc/default/ds41'):
+            if '=' in line and not line.lstrip().startswith('#'):
+                k, v = line.split('=', 1)
+                cfg[k.strip()] = v.split('#')[0].strip().strip('"\'')
+    except OSError:
+        pass
+    cfg.update({k: v for k, v in os.environ.items() if k in ('RECIPE_DIR', 'UNIT', 'ROUTER_PORT', 'SWITCH')})
+    return cfg
+
+
+def env_file(path):
+    out = {}
+    try:
+        for line in open(path):
+            if '=' in line and not line.lstrip().startswith('#'):
+                k, v = line.split('=', 1)
+                out[k.strip()] = v.split('#')[0].strip()
+    except OSError:
+        pass
+    return out
+
+
+CFG = settings()
+ENV = os.path.join(CFG.get('RECIPE_DIR', '/opt/gnmac-1214'), '.env')
+UNIT = CFG.get('UNIT', 'ds41-1214.service')
+SWITCH = CFG.get('SWITCH', '/usr/local/sbin/ds41-switch')
+_e = env_file(ENV)
+CONTAINER = _e.get('NAME') or 'ds41-1214'
+LISTEN = ('127.0.0.1', int(CFG.get('ROUTER_PORT', 8001)))
+ENGINE = ('127.0.0.1', int(_e.get('PORT') or 8000))
+ENGINE_NAME = 'deepseek-v4.1-flash'
+BUILDS = {'DeepSeek-V4.1-Flash-1214-stock': ('stock', 'DeepSeek-V4.1-Flash-1214-hybrid'),
+          'DeepSeek-V4.1-Flash-1214-dealignai': ('dealignai', 'DeepSeek-V4.1-Flash-1214-hybrid-dealignai')}
+lock = threading.Lock()
+last_switch = {'target': None, 't': 0.0}
+
+
+def sh(*a):
+    r = subprocess.run(a, text=True, capture_output=True)
+    return r.stdout.strip()
+
+
+def state():
+    """(loaded hybrid dir or None, healthy bool, unit state, seconds since container start or None)"""
+    cmd = sh('docker', 'inspect', CONTAINER, '--format', '{{.State.Running}} {{.State.StartedAt}} {{range .Config.Cmd}}{{.}} {{end}}')
+    loaded, since = None, None
+    if cmd.startswith('true '):
+        m = re.search(r'/models/(\S+)', cmd)
+        loaded = m.group(1) if m else None
+        started = cmd.split()[1][:19]
+        try:
+            since = time.time() - calendar.timegm(time.strptime(started, '%Y-%m-%dT%H:%M:%S'))  # StartedAt is UTC
+        except ValueError:
+            since = None
+    try:
+        c = http.client.HTTPConnection(*ENGINE, timeout=3)
+        c.request('GET', '/health')
+        healthy = c.getresponse().status == 200
+    except OSError:
+        healthy = False
+    return loaded, healthy, sh('systemctl', 'is-active', UNIT), since
+
+
+def configured():
+    return env_file(ENV).get('HYBRID') or 'DeepSeek-V4.1-Flash-1214-hybrid'
+
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.0'
+
+    def log_message(self, fmt, *a):
+        print('%s %s' % (self.address_string(), fmt % a), flush=True)
+
+    def body(self):
+        n = int(self.headers.get('Content-Length') or 0)
+        return self.rfile.read(n) if n else b''
+
+    def send_json(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def say(self, req, text):
+        """Answer a chat request with a plain assistant message (stream or not)."""
+        cid, now, model = 'chatcmpl-router-' + uuid.uuid4().hex[:12], int(time.time()), req.get('model')
+        if req.get('stream'):
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            for delta, fin in (({'role': 'assistant', 'content': text}, None), ({}, 'stop')):
+                ch = {'id': cid, 'object': 'chat.completion.chunk', 'created': now, 'model': model,
+                      'choices': [{'index': 0, 'delta': delta, 'finish_reason': fin}]}
+                self.wfile.write(b'data: ' + json.dumps(ch).encode() + b'\n\n')
+            self.wfile.write(b'data: [DONE]\n\n')
+        else:
+            self.send_json(200, {'id': cid, 'object': 'chat.completion', 'created': now, 'model': model,
+                                 'choices': [{'index': 0, 'finish_reason': 'stop',
+                                              'message': {'role': 'assistant', 'content': text}}],
+                                 'usage': {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}})
+
+    def proxy(self, method, raw):
+        hdrs = {k: v for k, v in self.headers.items() if k.lower() not in ('host', 'content-length', 'connection')}
+        if raw:
+            hdrs['Content-Length'] = str(len(raw))
+        try:
+            c = http.client.HTTPConnection(*ENGINE, timeout=3600)
+            c.request(method, self.path, body=raw or None, headers=hdrs)
+            r = c.getresponse()
+        except OSError as e:
+            return self.send_json(502, {'error': {'message': f'engine unreachable: {e}'}})
+        self.send_response(r.status)
+        for k, v in r.getheaders():
+            if k.lower() not in ('transfer-encoding', 'connection', 'content-length'):
+                self.send_header(k, v)
+        self.end_headers()
+        while True:
+            chunk = r.read1(65536)
+            if not chunk:
+                break
+            self.wfile.write(chunk)
+            self.wfile.flush()
+
+    def do_GET(self):
+        if self.path.rstrip('/') in ('/v1/models', '/models'):
+            loaded, healthy, _, _ = state()
+            data = [{'id': mid, 'object': 'model', 'created': 0,
+                     'owned_by': 'local (loaded)' if (loaded == hyb and healthy) else 'local'}
+                    for mid, (_, hyb) in BUILDS.items()]
+            return self.send_json(200, {'object': 'list', 'data': data})
+        if self.path == '/health':
+            return self.send_json(200, {'status': 'ok'})
+        self.proxy('GET', b'')
+
+    def do_POST(self):
+        raw = self.body()
+        if not self.path.rstrip('/').endswith(('/chat/completions', '/completions')):
+            return self.proxy('POST', raw)
+        try:
+            req = json.loads(raw or b'{}')
+        except ValueError:
+            return self.send_json(400, {'error': {'message': 'bad JSON'}})
+        mid = req.get('model')
+        if mid == ENGINE_NAME:                       # old name: whatever is loaded
+            return self.proxy('POST', raw)
+        if mid not in BUILDS:
+            return self.send_json(404, {'error': {'message': f'unknown model {mid}; use one of {list(BUILDS)}'}})
+        short, hyb = BUILDS[mid]
+        loaded, healthy, unit, since = state()
+        if loaded == hyb and healthy:
+            req['model'] = ENGINE_NAME
+            return self.proxy('POST', json.dumps(req).encode())
+        with lock:
+            loading_this = (configured() == hyb and unit in ('activating', 'active') and not healthy) or \
+                           (last_switch['target'] == hyb and time.time() - last_switch['t'] < 90)
+            if loading_this:
+                t = since if (loaded == hyb and since is not None) else time.time() - last_switch['t']
+                return self.say(req, f'[router] {short} is still loading ({int(t // 60)} min {int(t % 60)} s so far). '
+                                     'Send your message again when it is ready.')
+            other = next((k for k, (s, h) in BUILDS.items() if h == loaded), None)
+            subprocess.Popen([SWITCH, short], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            last_switch.update(target=hyb, t=time.time())
+        what = f'unloading {other} and ' if other else ''
+        return self.say(req, f'[router] {what}loading {short} now. That takes a few minutes; '
+                             'send your message again when it is ready.')
+
+
+if __name__ == '__main__':
+    ThreadingHTTPServer.daemon_threads = True
+    ThreadingHTTPServer(LISTEN, H).serve_forever()

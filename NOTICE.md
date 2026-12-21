@@ -10,6 +10,7 @@ weights and no engine code.
 | [LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw) @ `014871e` | the routed experts, EXL3 2.9 bpw | MIT |
 | [CurtisAccelerate/DeepSeekv41-Flash-1017-EXL3-CMP170HX](https://github.com/CurtisAccelerate/DeepSeekv41-Flash-1017-EXL3-CMP170HX) @ `b8b9e99` | `quantization_config.json`, the EXL3/FP8 split (unchanged for 1214) | see that repository |
 | [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3), [vLLM](https://github.com/vllm-project/vllm) | EXL3 format and kernels; the inference engine (both inside the GNmac image) | MIT; Apache-2.0 |
+| [dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED](https://huggingface.co/dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED) @ `01c54b3` (DealignAI, with [Lyber AI](https://huggingface.co/lyber-ai/DeepSeek-V4.1-Flash-1214-UNCENSORED)) | the optional uncensored mod: its 92 edited tensors are downloaded from that repo by `mods/uncensored-dealignai/` and never redistributed here | DealignAI Community Model License v0.3 for the edits; MIT for the unchanged upstream weights |
 | [Sojun80/SojMMLU-30v1](https://github.com/Sojun80/SojMMLU-30v1) | the SojMMLU-30 questions used in `results/` (not redistributed here) | see that repository |
 
 `tools/download-1214.sh`, `tools/extract_official_nonexpert_local.py` and `patches/gnmac-1.2.0-to-1214.patch` are

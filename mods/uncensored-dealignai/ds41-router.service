@@ -1,0 +1,11 @@
+# Optional: copy to /etc/systemd/system/, then `systemctl daemon-reload && systemctl enable --now ds41-router`.
+[Unit]
+Description=ds41-router: lists the stock and dealignai DeepSeek-V4.1-Flash-1214 builds on 127.0.0.1:8001, switches on demand
+After=network.target docker.service
+
+[Service]
+ExecStart=/usr/bin/python3 -u /usr/local/sbin/ds41-router
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

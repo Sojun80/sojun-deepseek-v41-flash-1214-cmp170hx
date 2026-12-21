@@ -91,6 +91,14 @@ is limited by HBM bandwidth, and raising the HBM clock from ~1026 MHz to ~1863 M
 set through the HBM PLL, which `nvidia-smi` does not report. Any overclock or undervolt on a 170HX must be checked with
 a full-VRAM pattern sweep, not just a benchmark: the failure mode is wrong bytes, not a crash.
 
+## Optional mods
+
+Add these only after the base build works.
+
+| Mod | What it does |
+|---|---|
+| [Uncensored (dealignai)](mods/uncensored-dealignai/) | Builds a second hybrid with [dealignai's UNCENSORED 1214](https://huggingface.co/dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED) edits (92 tensors, 1.15 GiB, downloaded from their repo and checked by SHA-256). On this machine it removed stock 1214's refusals on China-politics questions. Switch builds with `HYBRID=` in `.env`, or with the included `ds41-switch` and an optional router that lists both builds in a chat UI. Its weights carry their own licence, which does not cover running it as a public service. |
+
 ## Credits
 
 Built on GNmac-lab's recipe, LibertAI's EXL3 export, Curtis White's quantization config, DeepSeek's model, and

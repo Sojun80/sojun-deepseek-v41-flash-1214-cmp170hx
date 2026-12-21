@@ -1,16 +1,18 @@
-diff -ru a/serve.sh b/serve.sh
+diff --git a/serve.sh b/serve.sh
+index ce88071..3dd9c3f 100755
 --- a/serve.sh
 +++ b/serve.sh
-@@ -18,13 +18,15 @@
+@@ -18,13 +18,16 @@ P2P=${P2P:-1}
  CACHE_DIR=${CACHE_DIR:-$PWD/cache}
  SPEC_TOKENS=${SPEC_TOKENS:-5}
  
 -MODEL=/models/DeepSeek-V4.1-Flash-1017-hybrid
 -ENGRAM=/models/DeepSeek-V4.1-Flash-1017-engram
 -for d in DeepSeek-V4.1-Flash-1017-hybrid DeepSeek-V4.1-Flash-1017-engram; do
-+MODEL=/models/DeepSeek-V4.1-Flash-1214-hybrid
++HYBRID=${HYBRID:-DeepSeek-V4.1-Flash-1214-hybrid}   # e.g. DeepSeek-V4.1-Flash-1214-hybrid-dealignai
++MODEL=/models/$HYBRID
 +ENGRAM=/models/DeepSeek-V4.1-Flash-1214-engram
-+for d in DeepSeek-V4.1-Flash-1214-hybrid DeepSeek-V4.1-Flash-1214-engram; do
++for d in "$HYBRID" DeepSeek-V4.1-Flash-1214-engram; do
    [ -d "$MODELS_DIR/$d" ] || { echo "missing $MODELS_DIR/$d (run tools/download.sh, then tools/make_hybrid.py)"; exit 1; }
  done
 -if docker ps --format '{{.Names}}' | grep -qx "$NAME"; then docker stop -t 120 "$NAME" > /dev/null; fi
@@ -22,7 +24,7 @@ diff -ru a/serve.sh b/serve.sh
  used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | paste -sd+ | bc)
  [ "$used" -gt 2000 ] && { echo "GPUs are busy ($used MiB in use): stop the other GPU process first"; exit 1; }
  
-@@ -41,7 +43,7 @@
+@@ -41,7 +44,7 @@ COMMON_ENV=(
    -e VLLM_EXL3_MOE_TP_ALIGN=128 -e VLLM_EXL3_MOE_TP_ROTATE=1
    -e NCCL_CUMEM_ENABLE=0 -e NCCL_CUMEM_HOST_ENABLE=0 "${P2P_ENV[@]}"
    -e DSV41_ENGRAM_STORAGE=ssd -e DSV41_ENGRAM_DIR="$ENGRAM"
@@ -31,7 +33,7 @@ diff -ru a/serve.sh b/serve.sh
    -e TORCH_CUDA_ARCH_LIST=8.0 -e TORCHINDUCTOR_CACHE_DIR=/root/.cache/inductor
    -e VLLM_DSV41_DECODE_SPLITK=1 -e DSV41_SHARED_HEAVY_BLOCKS=1 -e DSV41_DRAFT_HEAD_FP8=1
    -e DSV41_PREFILL_CHUNK_REQS=1 -e DSV41_INDEXER_BUF_MULT=4
-@@ -75,17 +77,24 @@
+@@ -75,17 +78,24 @@ done
  
  # The API has no authentication. It is published on $BIND only (127.0.0.1 by default): reach it from another
  # machine with an SSH local forward (ssh -N -L 127.0.0.1:$PORT:127.0.0.1:$PORT user@this-host), not a wider bind.
@@ -58,7 +60,8 @@ diff -ru a/serve.sh b/serve.sh
    --max-model-len "$MAX_MODEL_LEN" --max-num-seqs "$MAX_NUM_SEQS" --max-num-batched-tokens 2048 \
    --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
    --kv-cache-dtype fp8_ds_mla --enable-prefix-caching \
-diff -ru a/tools/fetch_official_nonexpert.py b/tools/fetch_official_nonexpert.py
+diff --git a/tools/fetch_official_nonexpert.py b/tools/fetch_official_nonexpert.py
+index 7eb0882..16d03cd 100644
 --- a/tools/fetch_official_nonexpert.py
 +++ b/tools/fetch_official_nonexpert.py
 @@ -1,4 +1,4 @@
@@ -67,7 +70,7 @@ diff -ru a/tools/fetch_official_nonexpert.py b/tools/fetch_official_nonexpert.py
  layer 0-39 routed experts and the Engram tables, ~17.5 GiB of 510 GB) with HTTP range requests, and write them as
  new safetensors files (one per source shard) plus a model.safetensors.index.json. Resumable: finished files are
  skipped. Set HF_TOKEN if your Hugging Face account needs a token for the repository.
-@@ -12,7 +12,7 @@
+@@ -12,7 +12,7 @@ import sys
  import time
  import urllib.request
  
@@ -76,10 +79,11 @@ diff -ru a/tools/fetch_official_nonexpert.py b/tools/fetch_official_nonexpert.py
  OUT = sys.argv[1]
  os.makedirs(OUT, exist_ok=True)
  
-diff -ru a/tools/make_hybrid.py b/tools/make_hybrid.py
+diff --git a/tools/make_hybrid.py b/tools/make_hybrid.py
+index 9b1d705..7200f10 100644
 --- a/tools/make_hybrid.py
 +++ b/tools/make_hybrid.py
-@@ -10,9 +10,9 @@
+@@ -10,9 +10,9 @@ import re
  import sys
  
  M, QCFG = sys.argv[1], sys.argv[2]
@@ -92,7 +96,7 @@ diff -ru a/tools/make_hybrid.py b/tools/make_hybrid.py
  os.makedirs(OUT, exist_ok=True)
  expert = re.compile(r"^layers\.\d+\.ffn\.experts\.")
  
-@@ -45,7 +45,7 @@
+@@ -45,7 +45,7 @@ cfg = json.load(open(os.path.join(M, OFF, "official-config.json")))
  cfg["quantization_config"] = json.load(open(QCFG))
  json.dump(cfg, open(os.path.join(OUT, "config.json"), "w"), indent=2)
  json.dump(json.load(open(QCFG)), open(os.path.join(OUT, "quantization_config.json"), "w"), indent=2)
