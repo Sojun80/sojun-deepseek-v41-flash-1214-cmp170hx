@@ -1,0 +1,61 @@
+diff --git a/patches/dsv41_variants/variants/dsv41_split_reduce.py b/patches/dsv41_variants/variants/dsv41_split_reduce.py
+--- a/patches/dsv41_variants/variants/dsv41_split_reduce.py
++++ b/patches/dsv41_variants/variants/dsv41_split_reduce.py
+@@ -166,6 +166,29 @@
+     return m.metas_for(T, cuts)
+ 
+ 
++def _cand_op(attn):
++    """The slice-sensitive candidate-block user of this layer: its indexer op, or None."""
++    op = getattr(getattr(attn, "indexer", None), "indexer_op", None)
++    return op if op is not None and getattr(op, "candidate_blocks", None) is not None else None
++
++
++def _cand_restore(attn, i, n_i):
++    """Layers after candidate_source_layer_id mask their scores with the candidate blocks that layer published into
++    one shared buffer, rows [0, n) of whatever ran last. Run per slice, that is the last slice's rows: put this
++    slice's rows back first (same trap as the top-k rows). Without it the decode rows of slice 0 are masked with a
++    long prompt's blocks; fewer than top-k scores survive and top_k_per_row_decode emits uninitialised indices
++    (Xid 31)."""
++    op = _cand_op(attn)
++    if op is not None and not op.candidate_write:
++        op.candidate_blocks[:n_i].copy_(_TK["stash"][("cand", i)])    # KeyError = source layer not sliced: fail loudly
++
++
++def _cand_keep(attn, i, n_i):
++    op = _cand_op(attn)
++    if op is not None and op.candidate_write:
++        _TK["stash"][("cand", i)] = op.candidate_blocks[:n_i].clone()
++
++
+ def _split_tail(self, positions, x, input_ids, residual, post_mix, res_mix, attn_pre):
+     T = positions.shape[0]
+     tm = _timing() and len(_EV) < 4000
+@@ -200,11 +223,13 @@
+                 # per slice, the buffer holds the last slice's rows: put back this slice's rows first.
+                 if tkb is not None and not has_idx and i in _TK["stash"]:
+                     tkb[:n_i].copy_(_TK["stash"][i])
++                _cand_restore(attn, i, n_i)
+                 fc.attn_metadata = metas[i]
+                 try:
+                     o_s = attn(positions[s], x[s], None)
+                 finally:
+                     fc.attn_metadata = full
++                _cand_keep(attn, i, n_i)
+                 if tkb is not None and has_idx:
+                     _TK["stash"][i] = tkb[:n_i].clone()
+                 if i == 0:
+@@ -376,11 +401,13 @@
+             n_i = s.stop - s.start
+             if tkb is not None and not has_idx and i in _TK["stash"]:
+                 tkb[:n_i].copy_(_TK["stash"][i])
++            _cand_restore(attn, i, n_i)
+             fc.attn_metadata = metas[i]
+             try:
+                 o_s = attn(positions[s], xa, None)
+             finally:
+                 fc.attn_metadata = full
++            _cand_keep(attn, i, n_i)
+             if tkb is not None and has_idx:
+                 _TK["stash"][i] = tkb[:n_i].clone()
+             _m._dsv41_mhc_join()
