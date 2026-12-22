@@ -19,7 +19,7 @@ answers on SojMMLU v3. The memory clock matters most: the same build at "mining"
 ## What changes for 1214
 
 DeepSeek-V4.1-Flash-1214 has the same `config.json`, the same 96,085 tensor names and the same Engram shard layout
-(shards 47 and 48, byte-identical sizes) as 1017, so GNmac's image and every shape-specific kernel apply unchanged.
+(shards 47 and 48, byte-identical sizes) as 1017, so every shape-specific kernel of GNmac's applies unchanged.
 The patch ([patches/gnmac-1.2.0-to-1214.patch](patches/gnmac-1.2.0-to-1214.patch), against GNmac commit `2ad5741`)
 changes three files:
 
@@ -32,6 +32,8 @@ changes three files:
 It also carries two operational changes to `serve.sh` that the measured setup ran with: `NETWORK_MODE=host` (host
 networking, API bound to `BIND`) as an alternative to the default port publish, and refusing to start when a container
 with the same name exists instead of stopping and removing it.
+
+A second patch fixes a crash in the engine image: see [Crash fix](#crash-fix-2026-12-22).
 
 The expert pack is [LibertAI's 1214 EXL3 2.9 bpw export](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw).
 It uses the same recipe as the 1017 pack GNmac's kernels were tuned for: `mul1` codebook, 3 bpw routed experts with
@@ -52,10 +54,10 @@ It uses the same recipe as the 1017 pack GNmac's kernels were tuned for: `mul1` 
 
 ```bash
 git clone https://github.com/Sojun80/sojun-deepseek-v41-flash-1214-cmp170hx.git ds41-1214 && cd ds41-1214
-./setup.sh                                # clones GNmac @ 2ad5741 into ./gnmac-1214, applies the patch, adds tools
+./setup.sh                                # clones GNmac @ 2ad5741 into ./gnmac-1214, applies the patches, adds tools
 cd gnmac-1214
 cp ../.env.1214.example .env && $EDITOR .env    # MODELS_DIR, NAME, ENGRAM_RAM_DIR
-docker/build.sh                           # GNmac's engine image, unchanged
+docker/build.sh                           # GNmac's engine image, with the crash fix
 tools/download-1214.sh                    # downloads, verifies SHA-256 and assembles the hybrid (~404 GiB)
 ```
 
@@ -73,6 +75,34 @@ localhost and use an SSH tunnel from other machines.
 If you already have the full official 1214 checkpoint on disk, `tools/extract_official_nonexpert_local.py SRC OUT`
 writes the non-expert set from it instead of downloading it again, and the Engram directory can be hardlinks to its
 shards 47 and 48.
+
+## Crash fix (2026-12-22)
+
+GNmac 1.2.0 can crash with `CUDA error: an illegal memory access was encountered` (Xid 31 in `dmesg`) when a new
+prompt of more than 16,384 tokens is read while a short request (roughly 500-2,500 tokens so far) is generating. It
+happened six times here in two days of running three or four requests at once.
+
+- **Cause:** `dsv41_split_reduce` runs large steps in two row slices, and both write their candidate blocks to the same
+  rows of one shared buffer. The short requests are then filtered with the long prompt's blocks. When too few scores
+  are left, vLLM's `top_k_per_row_decode` returns uninitialised positions, and the next kernel reads from them.
+- **Fix:** [patches/fix-split-step-crash.patch](patches/fix-split-step-crash.patch) keeps each slice's candidate blocks
+  and puts them back before they are used. The vLLM kernel itself is not changed.
+- **Tested** on the machine in [results/](results/4x-cmp170hx-epyc7532-2026-12-20.md), with a 524,288 context and 0.97
+  GPU memory use: the same load crashed the old image after 49 s and ran 630 s without an error on the fixed one. No
+  slowdown was seen. The decode table above was measured before the fix and has not been repeated.
+
+The old behaviour could also pick the wrong context for these requests without crashing. How much that affected
+answers was not measured.
+
+**If you built the image before this fix**, pull this repository, then in your `gnmac-1214` directory:
+
+```bash
+git apply ../patches/fix-split-step-crash.patch
+docker/build.sh                           # then restart the server
+```
+
+To check it, run `python3 bench/split-crash-check.py` from this repository while nothing else uses the server. On an
+unpatched image it can crash the server.
 
 ## Checking your build
 
