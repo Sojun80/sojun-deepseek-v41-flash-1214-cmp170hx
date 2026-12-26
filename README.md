@@ -34,6 +34,7 @@ networking, API bound to `BIND`) as an alternative to the default port publish, 
 with the same name exists instead of stopping and removing it.
 
 A second patch fixes a crash in the engine image: see [Crash fix](#crash-fix-2026-12-22).
+A third fixes wrong file paths, names and numbers in longer chats: see [Copying fix](#copying-fix-2026-12-25).
 
 The expert pack is [LibertAI's 1214 EXL3 2.9 bpw export](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw).
 It uses the same recipe as the 1017 pack GNmac's kernels were tuned for: `mul1` codebook, 3 bpw routed experts with
@@ -57,7 +58,7 @@ git clone https://github.com/Sojun80/sojun-deepseek-v41-flash-1214-cmp170hx.git 
 ./setup.sh                                # clones GNmac @ 2ad5741 into ./gnmac-1214, applies the patches, adds tools
 cd gnmac-1214
 cp ../.env.1214.example .env && $EDITOR .env    # MODELS_DIR, NAME, ENGRAM_RAM_DIR
-docker/build.sh                           # GNmac's engine image, with the crash fix
+docker/build.sh                           # GNmac's engine image, with both fixes
 tools/download-1214.sh                    # downloads, verifies SHA-256 and assembles the hybrid (~404 GiB)
 ```
 
@@ -103,6 +104,42 @@ docker/build.sh                           # then restart the server
 
 To check it, run `python3 bench/split-crash-check.py` from this repository while nothing else uses the server. On an
 unpatched image it can crash the server.
+
+## Copying fix (2026-12-25)
+
+GNmac 1.2.0 can miscopy long paths, names and numbers once a chat is longer than about 500-1,000 tokens. In agent
+use this shows up as failed file reads and folders that do not exist.
+
+- **Cause:** the sparse-attention layers take turns building a list of which earlier tokens to look at, and the layers
+  after each builder reuse its list. `deepinfer_sm80_rocm.patch` caches the finished list once per KV-cache group, but
+  the cache key does not say which layer built it. Many layers therefore use the list of an earlier builder. Short
+  prompts are not affected, because every token is selected.
+- **Fix:** [patches/fix-stale-lookback-lists.patch](patches/fix-stale-lookback-lists.patch) adds the building layer to
+  both cache keys (prefill and decode), one line each.
+- **Tested** on the machine in [results/](results/4x-cmp170hx-epyc7532-2026-12-20.md), same settings, one run each, with
+  40 chats that had already used one long folder path 12 times:
+
+  | | Wrong paths | Speed, 4 chats at once |
+  |---|---:|---:|
+  | before | 30 of 40 | 285 tok/s |
+  | with the fix | 0 of 40 | 295 tok/s |
+  | fix removed again | 29 of 40 | |
+
+  The decode table at the top was measured before the fix and has not been repeated.
+
+darkmaniac7 found the same cause independently and proposed a different fix to GNmac-lab in
+[pull request 2](https://github.com/GNmac-lab/deepseek-v41-flash-1017-cmp170hx/pull/2), with tests at 73k-92k tokens.
+Use one of the two, not both.
+
+**If you built the image before this fix**, pull this repository, then in your `gnmac-1214` directory:
+
+```bash
+git apply ../patches/fix-stale-lookback-lists.patch
+docker/build.sh                           # then restart the server
+```
+
+To check it, run `python3 bench/path-copy-check.py` from this repository. It is a slightly easier version of the test
+above: the unpatched image got 15 of 40 wrong.
 
 ## Checking your build
 
